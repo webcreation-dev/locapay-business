@@ -129,6 +129,84 @@ app.get('/api/qr', (_req, res) => {
     res.json({ qr: currentQR });
 });
 
+// --- Chaînes WhatsApp (annuaire public), via le client déjà connecté ---
+// Routes protégées : le port est public et chaque recherche passe par le compte WhatsApp du bot.
+// Jeton : BOT_INTERNAL_TOKEN, ou à défaut FACEBOOK_MEDIA_ENRICHMENT_TOKEN (déjà configuré).
+function requireInternalToken(req, res, next) {
+    const expected = process.env.BOT_INTERNAL_TOKEN || process.env.FACEBOOK_MEDIA_ENRICHMENT_TOKEN;
+    if (!expected) return res.status(503).json({ error: 'Jeton interne non configuré' });
+    if (req.get('x-internal-token') !== expected) return res.status(401).json({ error: 'Accès interne non autorisé' });
+    next();
+}
+
+function serializeChannel(channel) {
+    const meta = channel.channelMetadata || {};
+    const inviteCode = meta.inviteCode || meta.invite || null;
+    return {
+        id: channel.id?._serialized || channel.id || null,
+        name: channel.name || meta.name || null,
+        description: channel.description || meta.description || null,
+        inviteLink: inviteCode ? `https://whatsapp.com/channel/${inviteCode}` : null,
+        subscribers: meta.subscribersCount ?? meta.size ?? null,
+        verified: meta.verified ?? (meta.verification === 'VERIFIED' ? true : null),
+        createdAt: meta.createdAtTs ? new Date(meta.createdAtTs * 1000).toISOString() : null,
+    };
+}
+
+function requireConnectedClient(res) {
+    if (typeof client === 'undefined' || !client.info) {
+        res.status(503).json({ error: `Client WhatsApp non connecté (statut : ${botStatus})` });
+        return false;
+    }
+    return true;
+}
+
+/**
+ * GET /api/channels/search?q=immobilier&countries=BJ,TG&view=2&limit=100
+ * view : 0 recommandées, 1 tendances, 2 populaires, 3 nouvelles (ignoré si q est renseigné).
+ */
+app.get('/api/channels/search', requireInternalToken, async (req, res) => {
+    if (!requireConnectedClient(res)) return;
+    try {
+        const countryCodes = String(req.query.countries || 'BJ').split(',').map(c => c.trim().toUpperCase()).filter(Boolean);
+        const view = Number(req.query.view ?? 0);
+        const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 200);
+        const channels = await client.searchChannels({
+            searchText: String(req.query.q || ''),
+            countryCodes,
+            view: [0, 1, 2, 3].includes(view) ? view : 0,
+            limit,
+            skipSubscribedNewsletters: req.query.skipSubscribed === 'true',
+        });
+        res.json({ count: channels.length, channels: channels.map(serializeChannel) });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/channels/subscribed : chaînes auxquelles le compte du bot est abonné.
+app.get('/api/channels/subscribed', requireInternalToken, async (_req, res) => {
+    if (!requireConnectedClient(res)) return;
+    try {
+        const channels = await client.getChannels();
+        res.json({ count: channels.length, channels: channels.map(serializeChannel) });
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
+// GET /api/channels/by-invite/0029Vb9ZRVrL7UVX5T20Cf2g : détails d'une chaîne à partir de son lien.
+app.get('/api/channels/by-invite/:code', requireInternalToken, async (req, res) => {
+    if (!requireConnectedClient(res)) return;
+    try {
+        const channel = await client.getChannelByInviteCode(req.params.code);
+        if (!channel) return res.status(404).json({ error: 'Chaîne introuvable' });
+        res.json(serializeChannel(channel));
+    } catch (e) {
+        res.status(500).json({ error: e.message });
+    }
+});
+
 app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
