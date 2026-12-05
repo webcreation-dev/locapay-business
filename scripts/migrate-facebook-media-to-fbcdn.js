@@ -112,7 +112,7 @@ async function main() {
     ORDER BY real_property_id, created_at DESC`, [SINCE, activeIds]);
   console.log(`${posts.length} bien(s) actif(s) avec un post Facebook connu du bot`);
 
-  const totals = { migrated: 0, skipped: 0, textMismatch: 0, failed: 0, imagesReplaced: 0, videosReplaced: 0, bunnyFiles: 0, bunnyVideos: 0 };
+  const totals = { migrated: 0, skipped: 0, textMismatch: 0, imagesKept: 0, failed: 0, imagesReplaced: 0, videosReplaced: 0, bunnyFiles: 0, bunnyVideos: 0 };
   let done = 0;
 
   for (const post of posts) {
@@ -143,7 +143,9 @@ async function main() {
       }
 
       // On ne remplace une catégorie que si on a de quoi la remplacer.
-      const replaceImages = newImages.length > 0;
+      // Jamais moins de photos qu'avant (photos d'enrichissement absentes du post, liens trop proches de l'expiration).
+      const replaceImages = newImages.length > 0 && newImages.length >= oldImages.length;
+      if (newImages.length > 0 && !replaceImages) totals.imagesKept++;
       const replaceVideo = Boolean(newVideo);
       if (!replaceImages && !replaceVideo) {
         totals.skipped++; continue;
