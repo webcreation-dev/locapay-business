@@ -98,13 +98,19 @@ async function main() {
     + `${SINCE ? `posts créés depuis ${SINCE.toISOString()}` : 'tous les biens actifs'} — `
     + `copies Bunny ${DELETE_BUNNY ? 'SUPPRIMÉES' : 'conservées'} — base ${new URL(process.env.LOCAPAY_DATABASE_URL).host}`);
 
+  // Biens Facebook actifs côté NestJS : la liste est courte (les biens sont désactivés au 4e jour).
+  const { rows: active } = await nest.query(
+    'SELECT "id" FROM "property" WHERE "source_facebook" = TRUE AND "is_active" = TRUE');
+  const activeIds = active.map(row => row.id);
+  console.log(`${activeIds.length} bien(s) Facebook actif(s) dans la base NestJS`);
+
   // Un bien peut venir de plusieurs posts (doublons) : on garde le plus récent.
   const { rows: posts } = await bot.query(`
     SELECT DISTINCT ON (real_property_id) real_property_id, post_id, text, image_urls, video_url
     FROM facebook_posts
-    WHERE real_property_id IS NOT NULL AND ($1::timestamptz IS NULL OR created_at >= $1)
-    ORDER BY real_property_id, created_at DESC`, [SINCE]);
-  console.log(`${posts.length} bien(s) candidat(s)`);
+    WHERE real_property_id = ANY($2::int[]) AND ($1::timestamptz IS NULL OR created_at >= $1)
+    ORDER BY real_property_id, created_at DESC`, [SINCE, activeIds]);
+  console.log(`${posts.length} bien(s) actif(s) avec un post Facebook connu du bot`);
 
   const totals = { migrated: 0, skipped: 0, textMismatch: 0, failed: 0, imagesReplaced: 0, videosReplaced: 0, bunnyFiles: 0, bunnyVideos: 0 };
   let done = 0;
