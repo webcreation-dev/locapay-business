@@ -18,6 +18,7 @@
 //   --apply         modifie la base (sinon simulation, rien n'est modifié)
 //   --delete-bunny  supprime aussi les copies Bunny. JAMAIS sur une base de dev copiée de la prod :
 //                   ses galeries pointent vers les mêmes fichiers Bunny que la prod.
+//   --tarification=MONTHLY  seulement les biens de cette tarification (MONTHLY, DAILY…)
 //   --since=all     tous les biens actifs (défaut : posts créés depuis minuit, heure du Bénin)
 //   LOCAPAY_NEST_URL  base de l'API à qui demander de vider le cache
 //                   (défaut http://nestjs_app:8000/properties ; dev : http://nestjs_app_dev:3000/properties)
@@ -35,6 +36,7 @@ const args = Object.fromEntries(process.argv.slice(2).map(arg => {
 }));
 const APPLY = Boolean(args.apply);
 const DELETE_BUNNY = Boolean(args['delete-bunny']);
+const TARIFICATION = typeof args.tarification === 'string' ? args.tarification.toUpperCase() : null;
 const LIMIT = args.limit ? Number(args.limit) : Infinity;
 const MARGIN_MS = 6 * 60 * 60 * 1000; // un lien qui expire dans moins de 6 h n'est pas utilisé
 
@@ -100,9 +102,10 @@ async function main() {
 
   // Biens Facebook actifs côté NestJS : la liste est courte (les biens sont désactivés au 4e jour).
   const { rows: active } = await nest.query(
-    'SELECT "id" FROM "property" WHERE "source_facebook" = TRUE AND "is_active" = TRUE');
+    'SELECT "id" FROM "property" WHERE "source_facebook" = TRUE AND "is_active" = TRUE'
+      + ' AND ($1::text IS NULL OR "tarification"::text = $1)', [TARIFICATION]);
   const activeIds = active.map(row => row.id);
-  console.log(`${activeIds.length} bien(s) Facebook actif(s) dans la base NestJS`);
+  console.log(`${activeIds.length} bien(s) Facebook actif(s)${TARIFICATION ? ` en ${TARIFICATION}` : ''} dans la base NestJS`);
 
   // Un bien peut venir de plusieurs posts (doublons) : on garde le plus récent.
   const { rows: posts } = await bot.query(`
