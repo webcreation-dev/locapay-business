@@ -3003,10 +3003,10 @@ Texte à analyser : "${description}"
                         });
 
                         try {
-                            // a. Télécharger et uploader la vidéo sur Bunny
-                            console.log(`🎬 [Backfill Videos] [${i + 1}/${posts.length}] Téléchargement vidéo: ${post.video_url.substring(0, 60)}...`);
-                            const { processVideoForBunny } = require('./facebook-processor');
-                            const videoResult = await processVideoForBunny(post.video_url, post.post_id);
+                            // a. Récupérer le lien MP4 direct chez Facebook (plus de Bunny)
+                            console.log(`🎬 [Backfill Videos] [${i + 1}/${posts.length}] Lien vidéo: ${post.video_url.substring(0, 60)}...`);
+                            const { resolveFacebookVideo } = require('./facebook-processor');
+                            const videoResult = await resolveFacebookVideo(post.video_url);
 
                             if (!videoResult) {
                                 console.log(`❌ [Backfill Videos] [${i + 1}/${posts.length}] Échec upload vidéo pour bien #${post.real_property_id}`);

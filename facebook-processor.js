@@ -10,8 +10,9 @@ const axios = require('axios');
 const fs = require('fs');
 const path = require('path');
 const nodemailer = require('nodemailer');
-const { execSync } = require('child_process');
-const os = require('os');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileAsync = promisify(execFile);
 
 // ─── CONFIGURATION BUNNY STREAM (Vidéos) ────────────────────────────────────
 const BUNNY_STREAM_LIBRARY_ID = process.env.BUNNY_STREAM_LIBRARY_ID;
@@ -258,49 +259,52 @@ async function downloadImageAsBase64(url, timeoutMs = 15000) {
 }
 
 /**
- * Télécharge une vidéo Facebook/Reel via yt-dlp
- * @param {string} videoUrl - URL Facebook de la vidéo/reel
- * @returns {Promise<string|null>} - Chemin du fichier téléchargé ou null si échec
+ * Date d'expiration d'un lien fbcdn signé : le paramètre oe= est un timestamp Unix en hexadécimal.
+ * @returns {Date|null}
  */
-async function downloadFacebookVideo(videoUrl) {
+function fbcdnExpiresAt(url) {
+  try {
+    const oe = new URL(url).searchParams.get('oe');
+    if (!oe || !/^[0-9a-f]+$/i.test(oe)) return null;
+    return new Date(parseInt(oe, 16) * 1000);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Récupère le lien MP4 direct (fbcdn) d'une vidéo/reel Facebook, sans rien télécharger ni
+ * stocker : l'appli lit la vidéo chez Facebook. Le lien expire au bout de ~4 jours (oe=),
+ * soit la durée de vie d'un bien Facebook. Remplace l'ancien téléchargement + Bunny Stream.
+ * @param {string} videoUrl - URL Facebook de la vidéo/reel (video_url de facebook_posts)
+ * @returns {Promise<{url: string, mimeType: string, expiresAt: string|null}|null>}
+ */
+async function resolveFacebookVideo(videoUrl) {
   if (!videoUrl || !videoUrl.includes('facebook.com')) {
     console.warn(`⚠️ [Facebook Video] URL invalide: ${videoUrl}`);
     return null;
   }
 
-  const tempDir = os.tmpdir();
-  const outputPath = path.join(tempDir, `fb_video_${Date.now()}.mp4`);
-
   try {
-    console.log(`📹 [Facebook Video] Téléchargement de ${videoUrl.substring(0, 60)}...`);
-
-    // Utiliser yt-dlp pour télécharger la vidéo
-    // --quiet : pas de sortie verbose
-    // --no-warnings : pas de warnings
-    // -f best : meilleure qualité disponible
-    // --merge-output-format mp4 : forcer le format mp4
-    const cmd = `yt-dlp "${videoUrl}" -o "${outputPath}" --quiet --no-warnings -f "best[ext=mp4]/best" --merge-output-format mp4`;
-
-    execSync(cmd, {
-      timeout: 120000, // 2 minutes max
-      stdio: ['pipe', 'pipe', 'pipe']
-    });
-
-    // Vérifier que le fichier existe
-    if (fs.existsSync(outputPath)) {
-      const stats = fs.statSync(outputPath);
-      console.log(`✅ [Facebook Video] Téléchargé: ${(stats.size / (1024 * 1024)).toFixed(2)} MB`);
-      return outputPath;
+    // execFile (pas de shell) : l'URL ne peut pas injecter de commande. Formats progressifs Facebook (hd/sd :
+    // image ET son dans un seul MP4), sinon -g renverrait deux liens DASH séparés (vidéo muette).
+    const { stdout } = await execFileAsync('yt-dlp', [
+      '-g', '-f', 'hd/sd/best[vcodec!=none][acodec!=none]', '--no-warnings', '--no-update', '--socket-timeout', '30', videoUrl,
+    ], { timeout: 90000 });
+    const url = stdout.split('\n').map(line => line.trim()).find(line => /^https:\/\//.test(line));
+    if (!url) {
+      console.warn(`⚠️ [Facebook Video] Aucun lien direct pour ${videoUrl.substring(0, 60)}`);
+      return null;
     }
-
-    console.warn(`⚠️ [Facebook Video] Fichier non trouvé après téléchargement`);
-    return null;
+    const expires = fbcdnExpiresAt(url);
+    if (expires && expires.getTime() < Date.now() + 60 * 60 * 1000) {
+      console.warn(`⚠️ [Facebook Video] Lien déjà (presque) expiré pour ${videoUrl.substring(0, 60)}`);
+      return null;
+    }
+    console.log(`✅ [Facebook Video] Lien direct obtenu (expire ${expires ? expires.toISOString() : 'inconnu'})`);
+    return { url, mimeType: 'video/mp4', expiresAt: expires ? expires.toISOString() : null };
   } catch (err) {
-    console.error(`❌ [Facebook Video] Erreur téléchargement: ${err.message}`);
-    // Nettoyer le fichier partiel si existant
-    if (fs.existsSync(outputPath)) {
-      fs.unlinkSync(outputPath);
-    }
+    console.error(`❌ [Facebook Video] Erreur yt-dlp: ${err.message.split('\n')[0]}`);
     return null;
   }
 }
@@ -397,54 +401,6 @@ async function deleteBunnyStreamVideo(videoId) {
   }
 }
 
-/**
- * Télécharge une vidéo Facebook et l'upload sur Bunny Stream
- * @param {string} videoUrl - URL Facebook de la vidéo/reel
- * @param {string} postId - ID du post (pour le titre)
- * @returns {Promise<{url: string, mimeType: string}|null>} - Objet media_url ou null
- */
-async function processVideoForBunny(videoUrl, postId) {
-  let localPath = null;
-
-  try {
-    // 1. Télécharger la vidéo
-    localPath = await downloadFacebookVideo(videoUrl);
-    if (!localPath) {
-      return null;
-    }
-
-    // 2. Lire le fichier en buffer
-    const buffer = fs.readFileSync(localPath);
-
-    // 3. Upload sur Bunny Stream
-    const title = `Facebook_${postId}_${Date.now()}`;
-    const result = await uploadToBunnyStream(buffer, title);
-
-    if (!result) {
-      return null;
-    }
-
-    console.log(`✅ [Facebook→Bunny] Vidéo uploadée: ${result.videoUrl}`);
-
-    return {
-      url: result.videoUrl,
-      mimeType: 'video/mp4'
-    };
-  } catch (err) {
-    console.error(`❌ [Facebook→Bunny] Erreur: ${err.message}`);
-    return null;
-  } finally {
-    // Nettoyer le fichier local
-    if (localPath && fs.existsSync(localPath)) {
-      try {
-        fs.unlinkSync(localPath);
-        console.log(`🗑️ [Facebook Video] Fichier temporaire supprimé`);
-      } catch (e) {
-        console.warn(`⚠️ [Facebook Video] Impossible de supprimer ${localPath}`);
-      }
-    }
-  }
-}
 
 /**
  * Appel OpenRouter (DeepSeek) pour extraction des données du post
@@ -763,9 +719,14 @@ async function processFacebookPost(post, db, groupInfo) {
       }
     }
 
-    // ── 4. Téléchargement des images ───────────────────────────────────────
+    // ── 4. Images ─────────────────────────────────────────────────────────
+    // Par défaut, les photos restent chez Facebook : on envoie leurs liens fbcdn (valables
+    // ~4,4 jours, la durée de vie d'un bien Facebook) et rien n'est stocké sur Bunny.
+    // FACEBOOK_STORE_IMAGES=true rétablit l'ancien comportement (téléchargement + Bunny).
+    const storeImages = process.env.FACEBOOK_STORE_IMAGES === 'true';
+    const directImageUrls = storeImages ? [] : imageUrls.filter(url => /^https:\/\/[^/]*fbcdn\.net\//.test(url));
     const imagesBase64 = [];
-    if (imageUrls.length > 0) {
+    if (storeImages && imageUrls.length > 0) {
       console.log(`📸 [Facebook] Téléchargement de ${imageUrls.length} image(s) pour post ${postId}...`);
       for (const url of imageUrls) { // Toutes les images par post
         const img = await downloadImageAsBase64(url);
@@ -777,16 +738,15 @@ async function processFacebookPost(post, db, groupInfo) {
       console.log(`✅ [Facebook] ${imagesBase64.length}/${imageUrls.length} images téléchargées pour post ${postId}`);
     }
 
-    // ── 4.5 Téléchargement et upload de la vidéo sur Bunny Stream ────────────
+    // ── 4.5 Vidéo : lien MP4 direct chez Facebook (plus de stockage Bunny) ───
     const mediaUrls = [];
     if (hasVideo) {
       console.log(`🎬 [Facebook] Vidéo détectée pour post ${postId}: ${post.video_url.substring(0, 60)}...`);
-      const videoResult = await processVideoForBunny(post.video_url, postId);
+      const videoResult = await resolveFacebookVideo(post.video_url);
       if (videoResult) {
         mediaUrls.push(videoResult);
-        console.log(`✅ [Facebook] Vidéo uploadée sur Bunny: ${videoResult.url}`);
       } else {
-        console.warn(`⚠️ [Facebook] Échec upload vidéo pour post ${postId} — on continue sans la vidéo`);
+        console.warn(`⚠️ [Facebook] Pas de lien vidéo pour post ${postId} — on continue sans la vidéo`);
       }
     }
 
@@ -916,13 +876,14 @@ async function processFacebookPost(post, db, groupInfo) {
       || process.env.NESTJS_API_URL?.replace('create-from-whatsapp', 'create-from-facebook')
       || 'http://nestjs_app:8000/properties/create-from-facebook';
 
-    console.log(`📤 [Facebook] Envoi à NestJS: ${imagesBase64.length} images, ${mediaUrls.length} vidéo(s), post ${postId}...`);
+    console.log(`📤 [Facebook] Envoi à NestJS: ${imagesBase64.length + directImageUrls.length} images, ${mediaUrls.length} vidéo(s), post ${postId}...`);
 
     const nestResponse = await axios.post(nestUrl, {
       description: post.text,
       manager_phone: managerPhone,
       images_base64: imagesBase64,
-      media_urls: mediaUrls, // URLs Bunny CDN (vidéos)
+      image_urls: directImageUrls, // Liens fbcdn directs (non stockés)
+      media_urls: mediaUrls, // Liens MP4 directs fbcdn (vidéos), avec expiresAt
       user_id: process.env.LOCAPAY_BOT_USER_ID || 1,
       extracted_data: extractedData,
       // Traçabilité Facebook
@@ -1217,5 +1178,6 @@ module.exports = {
   extractPropertyDataDeterministic,
   uploadToBunnyStream,
   deleteBunnyStreamVideo,
-  processVideoForBunny, // Pour le backfill des vidéos
+  resolveFacebookVideo, // Pour le backfill des vidéos
+  fbcdnExpiresAt,
 };
