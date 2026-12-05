@@ -114,6 +114,13 @@ async function main() {
 
   const totals = { migrated: 0, skipped: 0, textMismatch: 0, imagesKept: 0, failed: 0, imagesReplaced: 0, videosReplaced: 0, bunnyFiles: 0, bunnyVideos: 0 };
   let done = 0;
+  // Raisons détaillées des biens ignorés (--verbose : liste aussi les ids).
+  const skipReasons = {};
+  const skip = (id, reason) => {
+    totals.skipped++;
+    skipReasons[reason] = (skipReasons[reason] || 0) + 1;
+    if (args.verbose) console.log(`   ⏭️ #${id} ignoré : ${reason}`);
+  };
 
   for (const post of posts) {
     if (done >= LIMIT) break;
@@ -122,7 +129,7 @@ async function main() {
       const { rows: [property] } = await nest.query(
         'SELECT "id", "video_url", "source_facebook", "is_active", "description_original" FROM "property" WHERE "id" = $1', [propertyId]);
       if (!property || !property.source_facebook || !property.is_active) {
-        totals.skipped++; continue;
+        skip(propertyId, 'bien introuvable ou inactif'); continue;
       }
       if (!sameText(property.description_original, post.text)) {
         totals.textMismatch++; continue;
@@ -137,9 +144,13 @@ async function main() {
       const rawImages = Array.isArray(post.image_urls) ? post.image_urls : JSON.parse(post.image_urls || '[]');
       const newImages = oldImages.length ? [...new Set(rawImages)].filter(usable) : [];
       let newVideo = null;
+      let videoIssue = null;
       if (oldVideo && post.video_url) {
         const resolved = await resolveFacebookVideo(post.video_url);
         if (resolved && usable(resolved.url)) newVideo = resolved.url;
+        else videoIssue = resolved ? "vidéo : lien Facebook trop proche de l'expiration" : "vidéo : yt-dlp n'a pas trouvé de lien";
+      } else if (oldVideo) {
+        videoIssue = "vidéo : le post n'a pas de lien vidéo";
       }
 
       // On ne remplace une catégorie que si on a de quoi la remplacer.
@@ -148,7 +159,22 @@ async function main() {
       if (newImages.length > 0 && !replaceImages) totals.imagesKept++;
       const replaceVideo = Boolean(newVideo);
       if (!replaceImages && !replaceVideo) {
-        totals.skipped++; continue;
+        if (!oldImages.length && !oldVideo) {
+          skip(propertyId, galleries.length || property.video_url
+            ? 'aucun média Bunny (déjà sur fbcdn)' : 'aucun média du tout');
+          continue;
+        }
+        const parts = [];
+        if (oldImages.length) {
+          const fbcdnInPost = rawImages.filter(isFbcdn).length;
+          parts.push(!rawImages.length ? "photos : le post n'a pas de photo"
+            : !fbcdnInPost ? 'photos : aucun lien fbcdn dans le post'
+            : !newImages.length ? 'photos : liens fbcdn expirés (ou < 6 h)'
+            : 'photos : moins de liens fbcdn que de photos Bunny');
+        }
+        if (videoIssue) parts.push(videoIssue);
+        skip(propertyId, parts.join(' + '));
+        continue;
       }
 
       const filesToDelete = DELETE_BUNNY && replaceImages ? oldImages.map(g => storagePath(g.url)).filter(Boolean) : [];
@@ -215,6 +241,12 @@ async function main() {
   }
 
   console.log('\nRésumé :', totals);
+  if (totals.skipped) {
+    console.log('\nRaisons des biens ignorés :');
+    for (const [reason, count] of Object.entries(skipReasons).sort((a, b) => b[1] - a[1])) {
+      console.log(`  ${String(count).padStart(5)}  ${reason}`);
+    }
+  }
   await bot.end();
   await nest.end();
 }
