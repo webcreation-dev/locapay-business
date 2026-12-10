@@ -1440,6 +1440,10 @@ Texte à analyser : "${description}"
                     const texts = [];
                     const imagesBase64 = [];
                     const mediaUrls = [];
+                    // Médias relus chez WhatsApp par l'API (directPath + mediaKey) : rien sur Bunny.
+                    // WHATSAPP_STORE_MEDIA=true rétablit l'ancien envoi (photos base64 + vidéos Bunny).
+                    const whatsappMedia = [];
+                    const storeMedia = process.env.WHATSAPP_STORE_MEDIA === 'true';
                     let senderPhone = "";
 
                     // ✅ TRAÇABILITÉ WHATSAPP : Extraire chat_id, chat_name et premier timestamp du groupe
@@ -1553,6 +1557,16 @@ Texte à analyser : "${description}"
                         const isVideo = msg.media_mime_type?.startsWith('video/');
                         if (!msg.has_media || (!isImage && !isVideo)) continue;
 
+                        const raw = msg.raw_data || {};
+                        if (!storeMedia && raw.mediaKey && raw.directPath) {
+                            whatsappMedia.push({
+                                direct_path: raw.directPath,
+                                media_key: raw.mediaKey,
+                                mime_type: msg.media_mime_type || raw.mimetype || (isVideo ? 'video/mp4' : 'image/jpeg'),
+                            });
+                            continue;
+                        }
+
                         if (isVideo && msg.bunny_video_url) {
                             mediaUrls.push({
                                 url: msg.bunny_video_url,
@@ -1608,13 +1622,14 @@ Texte à analyser : "${description}"
 
 
                     try {
-                        console.log(`📤 Envoi à NestJS: ${imagesBase64.length} photo(s), ${mediaUrls.length} vidéo(s) Bunny, groupe: ${whatsappGroupName} (${whatsappGroupId})...`);
+                        console.log(`📤 Envoi à NestJS: ${imagesBase64.length} photo(s), ${mediaUrls.length} vidéo(s) Bunny, ${whatsappMedia.length} média(s) WhatsApp direct(s), groupe: ${whatsappGroupName} (${whatsappGroupId})...`);
                         const response = await axios.post(nestUrl, {
                             description: finalDescription,
                             description_original: finalDescription,
                             manager_phone: senderPhone,
                             images_base64: imagesBase64,
                             media_urls: mediaUrls,
+                            whatsapp_media: whatsappMedia,
                             user_id: process.env.LOCAPAY_BOT_USER_ID || 1,
                             extracted_data: extractedData,
                             // ✅ TRAÇABILITÉ : Métadonnées du groupe WhatsApp source
@@ -3408,7 +3423,14 @@ async function archiveWhatsAppMessage(message, { isLiveEvent = false } = {}) {
         deviceType: message.deviceType || null,
         rawData: {
             id: messageId, from: message.from, to: message.to, author: message.author,
-            fromMe: isFromMe, timestamp, type: message.type, hasMedia: Boolean(message.hasMedia)
+            fromMe: isFromMe, timestamp, type: message.type, hasMedia: Boolean(message.hasMedia),
+            // De quoi relire le média chez WhatsApp (chiffré) sans le stocker : l'API le
+            // télécharge et le déchiffre à l'affichage, le temps de vie du bien.
+            ...(message.hasMedia && message._data?.mediaKey && message._data?.directPath ? {
+                mediaKey: message._data.mediaKey,
+                directPath: message._data.directPath,
+                mimetype: message._data.mimetype || mediaMimeType || null,
+            } : {})
         }
     };
 
