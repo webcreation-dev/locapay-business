@@ -46,9 +46,6 @@ const CLIENT_SEARCH_KEYWORDS = [
   'recherche', 'cherche', 'besoin'
 ];
 
-// ─── REGEX TÉLÉPHONE BÉNINOIS ────────────────────────────────────────────────
-// Formats : 01 66 84 36 45 / 0190780657 / 96428419 / +229 01 96 23 95 85
-const PHONE_REGEX = /(?:\+?229[\s]?)?(?:0[0-9][\s.]?[0-9]{2}[\s.]?[0-9]{2}[\s.]?[0-9]{2}[\s.]?[0-9]{2}|[0-9]{8})/g;
 
 /**
  * Normalise le texte (unicode stylisé → ASCII, accents → base, minuscules)
@@ -178,26 +175,80 @@ function containsForbiddenKeyword(text) {
   return FORBIDDEN_KEYWORDS.find(kw => normalized.includes(kw)) || null;
 }
 
+// Même lecture que l'API (LOCAPAY-NEST-JS, import-manager-phone.util.ts) : un numéro béninois
+// devient 01XXXXXXXX, l'ancien format à 8 chiffres reçoit le préfixe 01.
+function normalizePhone(value) {
+  if (typeof value !== 'string') return null;
+  const input = value.normalize('NFKC').trim();
+  if (!/^\+?\d[\d\s().-]*$/.test(input)) return null;
+  let digits = input.replace(/\D/g, '');
+  const international = input.startsWith('+') || digits.startsWith('00');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('229') && (international || [11, 13].includes(digits.length))) {
+    digits = digits.slice(3);
+  } else if (international) {
+    return /^[1-9]\d{7,14}$/.test(digits) ? digits : null;
+  }
+  if (/^01[4-9]\d{7}$/.test(digits)) return digits;
+  if (/^[4-9]\d{7}$/.test(digits)) return `01${digits}`;
+  return null;
+}
+
+// "01 95 14 86 53 01 65 12 79 92" : deux numéros collés par des espaces.
+function splitPhoneRun(run) {
+  const parts = run.trim().split(/\s+/);
+  if (parts.length < 2 || parts.length > 30) return [];
+  const memo = new Map();
+  function read(start) {
+    if (start === parts.length) return [];
+    if (memo.has(start)) return memo.get(start);
+    let result = null;
+    for (let end = start + 1; end <= parts.length; end++) {
+      const value = parts.slice(start, end).join(' ');
+      if (value.replace(/\D/g, '').length > 17) break;
+      const phone = normalizePhone(value);
+      if (!phone) continue;
+      const rest = read(end);
+      if (!rest) continue;
+      result = [phone, ...rest];
+      break;
+    }
+    memo.set(start, result);
+    return result;
+  }
+  return read(0) || [];
+}
+
+/** Tous les numéros du texte, normalisés (01XXXXXXXX pour le Bénin), sans doublon. */
+function extractPhones(text) {
+  if (!text || typeof text !== 'string') return [];
+  // NFKC : chiffres stylisés (𝟎𝟏 𝟗𝟓…) → chiffres ASCII. Un "+" entre deux chiffres est un
+  // espace encodé (texte copié depuis une URL : "00229+01+97+73+73+30"), tout comme un "+"
+  // devant un numéro local ("Appel+0196778187") : seul "+229…" / "+33…" est un indicatif.
+  const normalized = text.normalize('NFKC')
+    .replace(/(\d)\+(?=\d)/g, '$1 ')
+    .replace(/\+(?=0[1-9])/g, ' ');
+  const phones = [];
+  for (const match of normalized.matchAll(/\+?\d(?:[\d\t .()-]*\d)?/g)) {
+    const run = match[0];
+    const before = normalized.slice(0, match.index).split('\n').pop() || '';
+    const after = normalized.slice(match.index + run.length);
+    // Montants : "65 000 000 F", "loyer : 90 000 000"
+    if (/^\s*(?:FCFA|CFA|F\b|francs?\b|mille\b|millions?\b|€|\$)/i.test(after)) continue;
+    if (/(?:loyer|prix|montant|caution|visite|visiter|compteurs?|conteurs?)\s*[:=]?\s*$/i.test(before)) continue;
+    const phone = normalizePhone(run);
+    const found = phone ? [phone] : splitPhoneRun(run);
+    for (const p of found) if (!phones.includes(p)) phones.push(p);
+  }
+  return phones;
+}
+
 /**
- * Extrait le premier numéro de téléphone béninois du texte
- * Retourne le numéro nettoyé (chiffres uniquement, avec +229 si présent) ou null
+ * Extrait le premier numéro de téléphone du texte, normalisé (01XXXXXXXX pour le Bénin), ou null.
+ * Lit aussi "90 63 39 69" (ancien format espacé) et les chiffres stylisés.
  */
 function extractPhone(text) {
-  if (!text) return null;
-  const matches = text.match(PHONE_REGEX);
-  if (!matches || matches.length === 0) return null;
-
-  // Prendre le premier match, nettoyer les espaces/points
-  const raw = matches[0].replace(/[\s.]/g, '');
-
-  // Valider la longueur (8 chiffres béninois ou 10 avec préfixe 01/02/...)
-  const digits = raw.replace(/\D/g, '');
-  if (digits.length < 8 || digits.length > 13) return null;
-
-  // Normaliser avec +229 si pas déjà là
-  if (raw.startsWith('+229')) return raw;
-  if (raw.startsWith('229')) return '+' + raw;
-  return raw;
+  return extractPhones(text)[0] || null;
 }
 
 /**
@@ -1170,6 +1221,7 @@ module.exports = {
   processFacebookPost,
   processFacebookBatch,
   extractPhone,
+  extractPhones,
   containsForbiddenKeyword,
   isNoiseBeforeAI,
   normalizeText,
